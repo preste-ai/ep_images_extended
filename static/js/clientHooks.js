@@ -1055,6 +1055,305 @@ exports.postAceInit = function (hook, context) {
         }
         // Note: We don't clear selection here for simple clicks - only the click-outside handler does that
       });
+      // ----------------------------
+      // PASTE PERMISSION
+      // ----------------------------
+      window.allowPasteImages = false;
+
+      $("#button-copy, #button-cut").on("click", function () {
+        window.allowPasteImages = true;
+      });
+
+      // REMOVE ALL OLD HANDLERS to avoid duplicates
+      $inner.off("paste");
+
+      // ADD SAFE SINGLE HANDLER
+      $inner.on("paste", function (evt) {
+        const clipboardData =
+          evt.originalEvent.clipboardData || window.clipboardData;
+
+        if (!clipboardData || !clipboardData.items) return;
+
+        // Detect if an image is being pasted
+        let imageItem = null;
+        for (let i = 0; i < clipboardData.items.length; i++) {
+          const item = clipboardData.items[i];
+          if (item.kind === "file" && item.type.startsWith("image/")) {
+            imageItem = item;
+            break;
+          }
+        }
+
+        // If no image → allow normal paste
+        if (!imageItem) return;
+
+        // -----------------------------------------
+        // BLOCK IMAGE PASTE unless permission true
+        // -----------------------------------------
+        if (!window.allowPasteImages) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation(); // ← CRITICAL FIX
+          // $.gritter.add({
+          //   title: "Paste blocked",
+          //   text: "Click the copy button before pasting images.",
+          //   class_name: "error",
+          //   sticky: false,
+          // });
+          return;
+        }
+
+        // -----------------------------------------
+        // USE PERMISSION ONCE
+        // -----------------------------------------
+        window.allowPasteImages = false;
+
+        // Allow image paste → continue with processing
+        evt.preventDefault();
+        evt.stopImmediatePropagation();
+
+        const file = imageItem.getAsFile();
+        if (!file) return;
+
+        // Move your original image-handling code here:
+        handleImageInsert(file);
+      });
+      async function handleImageInsert(file) {
+        let isValid = true;
+        const errorTitle = html10n.get("ep_images_extended.error.title");
+
+        // ----------------------------
+        // Validate MIME type
+
+        if (
+          clientVars.ep_images_extended &&
+          clientVars.ep_images_extended.fileTypes
+        ) {
+          const mimedb = clientVars.ep_images_extended.mimeTypes;
+          const mimeTypeInfo = mimedb[file.type];
+          let validMime = false;
+
+          if (mimeTypeInfo && mimeTypeInfo.extensions) {
+            for (const fileType of clientVars.ep_images_extended.fileTypes) {
+              if (mimeTypeInfo.extensions.includes(fileType)) {
+                validMime = true;
+                break;
+              }
+            }
+          }
+
+          if (!validMime) {
+            const errorMessage = html10n.get(
+              "ep_images_extended.error.fileType"
+            );
+            $.gritter.add({
+              title: errorTitle,
+              text: errorMessage,
+              sticky: true,
+              class_name: "error",
+            });
+            isValid = false;
+          }
+        }
+
+        // ----------------------------
+        // Validate size
+
+        if (
+          isValid &&
+          clientVars.ep_images_extended &&
+          file.size > clientVars.ep_images_extended.maxFileSize
+        ) {
+          const allowedSize =
+            clientVars.ep_images_extended.maxFileSize / 1000000;
+          const errorText = html10n.get("ep_images_extended.error.fileSize", {
+            maxallowed: allowedSize,
+          });
+
+          $.gritter.add({
+            title: errorTitle,
+            text: errorText,
+            sticky: true,
+            class_name: "error",
+          });
+          isValid = false;
+        }
+
+        if (!isValid) return;
+
+        // ----------------------------
+        // Helpers
+
+        const storageType =
+          (clientVars &&
+            clientVars.ep_images_extended &&
+            clientVars.ep_images_extended.storageType) ||
+          "base64";
+
+        window.epImageInsertUploadCache = window.epImageInsertUploadCache || {};
+
+        const insertIntoPad = (src, widthPx = null, heightPx = null) => {
+          _aceContext.callWithAce(
+            (ace) => {
+              ace.ace_doInsertImage(src, widthPx, heightPx);
+            },
+            "pasteImage",
+            true
+          );
+        };
+
+        const insertAsDataUrl = (blob) => {
+          const readerB64 = new FileReader();
+          readerB64.onload = (e_reader) => {
+            const dataUrl = e_reader.target.result;
+            const probeImg = new Image();
+            probeImg.onload = () =>
+              insertIntoPad(
+                dataUrl,
+                `${probeImg.naturalWidth}px`,
+                `${probeImg.naturalHeight}px`
+              );
+            probeImg.onerror = () => insertIntoPad(dataUrl);
+            probeImg.src = dataUrl;
+          };
+          readerB64.onerror = (e_reader) => {
+            console.error(
+              "[ep_images_extended paste] FileReader error:",
+              e_reader
+            );
+            $.gritter.add({
+              title: errorTitle,
+              text: "Error reading pasted image file.",
+              sticky: true,
+              class_name: "error",
+            });
+          };
+          readerB64.readAsDataURL(blob);
+        };
+
+        // ----------------------------
+        // BASE64
+
+        if (storageType === "base64") {
+          return insertAsDataUrl(file);
+        }
+
+        // ----------------------------
+        // S3 PRESIGNED UPLOAD
+
+        if (storageType === "s3_presigned") {
+          (async () => {
+            try {
+              const arrayBuf = await file.arrayBuffer();
+              const hashBuf = await crypto.subtle.digest("SHA-256", arrayBuf);
+              const hashHex = Array.from(new Uint8Array(hashBuf))
+                .map((b) => b.toString(16).padStart(2, "0"))
+                .join("");
+
+              if (window.epImageInsertUploadCache[hashHex]) {
+                const cachedUrl = window.epImageInsertUploadCache[hashHex];
+                const probeImg = new Image();
+                probeImg.onload = () =>
+                  insertIntoPad(
+                    cachedUrl,
+                    `${probeImg.naturalWidth}px`,
+                    `${probeImg.naturalHeight}px`
+                  );
+                probeImg.onerror = () => insertIntoPad(cachedUrl);
+                probeImg.src = cachedUrl;
+                return;
+              }
+
+              const queryParams = $.param({
+                name: file.name || `${hashHex}.png`,
+                type: file.type,
+              });
+
+              const presignData = await $.getJSON(
+                `${clientVars.padId}/pluginfw/ep_images_extended/s3_presign?${queryParams}`
+              );
+
+              if (
+                !presignData ||
+                !presignData.signedUrl ||
+                !presignData.publicUrl
+              ) {
+                throw new Error("Invalid presign response");
+              }
+
+              const uploadResp = await fetch(presignData.signedUrl, {
+                method: "PUT",
+                headers: { "Content-Type": file.type },
+                body: file,
+              });
+
+              if (!uploadResp.ok)
+                throw new Error(
+                  `S3 upload failed with status ${uploadResp.status}`
+                );
+
+              const publicUrl = presignData.publicUrl;
+              window.epImageInsertUploadCache[hashHex] = publicUrl;
+
+              const probeImg = new Image();
+              probeImg.onload = () =>
+                insertIntoPad(
+                  publicUrl,
+                  `${probeImg.naturalWidth}px`,
+                  `${probeImg.naturalHeight}px`
+                );
+              probeImg.onerror = () => insertIntoPad(publicUrl);
+              probeImg.src = publicUrl;
+            } catch (err) {
+              console.error(
+                "[ep_images_extended paste] S3 upload failed, falling back to base64:",
+                err
+              );
+              insertAsDataUrl(file);
+            }
+          })();
+          return;
+        }
+
+        (async () => {
+          try {
+            const formData = new FormData();
+            formData.append("file", file, file.name);
+
+            const uploadResp = await $.ajax({
+              type: "POST",
+              url: `${clientVars.padId}/pluginfw/ep_images_extended/upload`,
+              data: formData,
+              cache: false,
+              contentType: false,
+              processData: false,
+              timeout: 60000,
+              dataType: "json",
+            });
+
+            if (!uploadResp || !uploadResp.url) {
+              throw new Error("Invalid upload response");
+            }
+
+            const publicUrl = uploadResp.url;
+
+            const probeImg = new Image();
+            probeImg.onload = () =>
+              insertIntoPad(
+                publicUrl,
+                `${probeImg.naturalWidth}px`,
+                `${probeImg.naturalHeight}px`
+              );
+            probeImg.onerror = () => insertIntoPad(publicUrl);
+            probeImg.src = publicUrl;
+          } catch (err) {
+            console.error(
+              "[ep_images_extended paste] Server upload failed, falling back to base64:",
+              err
+            );
+            insertAsDataUrl(file);
+          }
+        })();
+      }
 
       // $inner.on('paste', function(evt) {
       //     const clipboardData = evt.originalEvent.clipboardData || window.clipboardData;
