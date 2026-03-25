@@ -5,6 +5,9 @@
 // automatic same-origin proxy fallback.  If the plugin is not present we simply fall back
 // to the native fetch logic.
 let fetchWithCorsProxy;
+let imgCopyright;
+let imgID;
+
 try {
   ({
     fetchWithCorsProxy,
@@ -1194,7 +1197,11 @@ exports.postAceInit = function (hook, context) {
         const insertIntoPad = (src, widthPx = null, heightPx = null) => {
           _aceContext.callWithAce(
             (ace) => {
-              ace.ace_doInsertImage(src, widthPx, heightPx);
+              const srcWithId = `${src}#imgID=${encodeURIComponent(
+                imgID
+              )}#imgCopyright=${encodeURIComponent(imgCopyright)}`;
+              console.log({ srcWithId }, { imgID }, { imgCopyright });
+              ace.ace_doInsertImage(srcWithId, widthPx, heightPx);
             },
             "pasteImage",
             true
@@ -2166,6 +2173,9 @@ exports.acePostWriteDomLineHTML = (hookName, context) => {
             src.startsWith("/"))
         ) {
           innerSpan.style.setProperty("--image-src", `url("${src}")`);
+          imgID = src.match(/#imgID=([^#]+)/)?.[1] || null;
+          imgCopyright = src.match(/#imgCopyright=([^#]+)/)?.[1] || null;
+          console.log({ imgID }, { imgCopyright });
         } // else { /* Invalid unescaped src warning removed */ }
       } catch (e) {
         console.error(
@@ -2533,6 +2543,10 @@ function _applyImageStylesForElement(outerSpan) {
     try {
       const decoded = decodeURIComponent(escSrc);
       innerSpan.style.setProperty("--image-src", `url("${decoded}")`);
+
+      imgID = decoded.match(/#imgID=([^#]+)/)?.[1] || null;
+      imgCopyright = decoded.match(/#imgCopyright=([^#]+)/)?.[1] || null;
+      console.log({ imgID }, { imgCopyright });
     } catch (_) {
       /* ignore */
     }
